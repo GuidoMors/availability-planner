@@ -53,6 +53,7 @@ try {
     }
     console.log(`${table}: ${rows.length} rows`);
   }
+  statements.push(`UPDATE "User" SET "isAdmin" = 1 WHERE lower("username") = 'groomp';`);
 
   writeFileSync(outputPath, `${statements.join("\n")}\n`, "utf8");
   console.log(`Data export created: ${outputPath}`);

@@ -13,7 +13,7 @@
     }
   ],
   "vars": {
-    "CORS_ORIGINS": "https://commontime.guidomors.workers.dev",
+    "CORS_ORIGINS": "https://commontime.guidomors.workers.dev, https://commontime.voedgoem.app",
     "SESSION_COOKIE_SAME_SITE": "none",
     "SESSION_COOKIE_SECURE": "true"
   },

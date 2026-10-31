@@ -100,6 +100,12 @@ Existing users have Argon2id hashes. That legacy hashing workload does not fit r
 
 New accounts receive a high-entropy recovery key displayed only once after signup. D1 stores only its SHA-256 hash. Recovery keys are single-use: successful recovery consumes the key, changes the password, and signs out existing sessions. New, migrated, and recovered passwords must be 6–128 characters and are stored as PBKDF2-SHA-256 hashes using 100,000 iterations via Web Crypto, the iteration ceiling supported by Cloudflare Workers' Web Crypto implementation. The Worker enforces credentialed CORS, HTTP-only signed sessions, D1-backed rate limits, and the existing API route behavior.
 
+## Administration
+
+The `groomp` account is promoted to administrator by the admin-users migration. Apply migrations to existing databases before deployment; the SQLite data export also grants administrator status to `groomp` after inserting imported users, so the documented export-then-import workflow preserves the promotion.
+
+Administrators see an **Admin** tab listing registered usernames, join dates, and recovery-key status. They can generate a replacement recovery key for any account. Each generated key is displayed once and only its SHA-256 hash is stored; generating a replacement invalidates the prior key. Administrators should share keys privately with the account owner.
+
 ## Useful commands
 
 - `npm run typecheck` — check Worker and generated Prisma Client types
