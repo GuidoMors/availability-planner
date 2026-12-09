@@ -116,3 +116,7 @@ Administrators see an **Admin** tab listing registered usernames, join dates, an
 - `npm run deploy` — deploy the Worker
 
 For Cloudflare Pages build settings and frontend configuration, see the separate `commontime` repository README.
+
+The group schedule API includes the names, colours, and selected-group members of overlapping group reservations. Deploy the Worker before a frontend version that uses these details.
+
+Weekly and alternating-week group reservations reject conflicts with other groups, including future specific-week bookings in the affected recurring weeks.

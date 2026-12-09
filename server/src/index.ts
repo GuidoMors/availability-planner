@@ -3,6 +3,7 @@ import { PrismaD1 } from "@prisma/adapter-d1";
 import { PrismaClient } from "./generated/prisma/client";
 import { z } from "zod";
 import { WorkerApp, rateLimit, type WorkerEnv, type WorkerRequest as Request, type WorkerResponse as Response } from "./worker-app.js";
+import { groupScheduleSlots, weekParity } from "./group-schedule.js";
 
 const prismaContext = new AsyncLocalStorage<PrismaClient>();
 const prisma = new Proxy({} as PrismaClient, {
@@ -80,7 +81,6 @@ const validWeekStart = (s: string) => {
   const d = new Date(`${s}T00:00:00.000Z`);
   return !Number.isNaN(d.getTime()) && d.getUTCDay() === 1 && d.toISOString().slice(0, 10) === s;
 };
-const weekParity = (weekStart: string, anchor: Date) => ((Math.floor((monday(weekStart).getTime() - anchor.getTime()) / 604800000) % 2) + 2) % 2;
 async function getStandard(userId: string): Promise<boolean[][]> {
   const rows = await prisma.standardSlot.findMany({ where: { userId } });
   const grid = Array.from({ length: 7 }, () => Array<boolean>(96).fill(false));
@@ -185,8 +185,8 @@ async function getGroupLayers(_userId: string, groupIds: string[], weekStart?: s
   }
   return layers;
 }
-async function groupLayerPayload(userId: string, groups: { id: string; name: string; color: string }[], weekStart: string) {
-  const layers = await getGroupLayers(userId, groups.map(g => g.id), weekStart);
+async function groupLayerPayload(userId: string, groups: { id: string; name: string; color: string }[], weekStart: string, includeCustom = true) {
+  const layers = await getGroupLayers(userId, groups.map(g => g.id), weekStart, includeCustom);
   return groups.map(g => ({ id: g.id, name: g.name, color: g.color, slots: flatten(layers.get(g.id)!) }));
 }
 async function getAllGroupAssignmentLayers(groupIds: string[]) {
@@ -204,7 +204,7 @@ async function getAllGroupAssignmentLayers(groupIds: string[]) {
   for (const slot of custom) layers.get(slot.groupId)![slot.day][slot.slot] = true;
   return layers;
 }
-async function hasGroupAssignmentConflict(groupId: string, slots: { day: number; slot: number }[], weekStart?: string, ignoredGroupIds: string[] = []) {
+async function hasGroupAssignmentConflict(groupId: string, slots: { day: number; slot: number }[], weekStart?: string, ignoredGroupIds: string[] = [], recurringBiweekly = false) {
   if (!slots.length) return false;
   const group = await prisma.plannerGroup.findUnique({
     where: { id: groupId },
@@ -216,7 +216,7 @@ async function hasGroupAssignmentConflict(groupId: string, slots: { day: number;
   for (const userId of participants) {
     const groups = await prisma.plannerGroup.findMany({ where: participantWhere(userId), select: { id: true } });
     const otherIds = groups.map(item => item.id).filter(id => id !== groupId && !ignoredGroupIds.includes(id));
-    const layers = await getGroupLayers(userId, otherIds, weekStart);
+    const layers = await getGroupLayers(userId, otherIds, weekStart, !recurringBiweekly);
     for (const layer of layers.values()) for (let d = 0; d < 7; d++) for (let s = 0; s < 96; s++) {
       if (layer[d][s] && slotKeys.has(`${d}:${s}`)) return true;
     }
@@ -230,6 +230,14 @@ async function hasGroupAssignmentConflict(groupId: string, slots: { day: number;
         })
       ]);
       if (custom.length || biweekly.some(schedule => schedule.slots.some(slot => slotKeys.has(`${slot.day}:${slot.slot}`)))) return true;
+    }
+    if (recurringBiweekly && weekStart && otherIds.length) {
+      const groupOwners = await prisma.plannerGroup.findMany({ where: { id: { in: otherIds } }, select: { id: true, ownerId: true } });
+      const custom = await prisma.groupCustomSlot.findMany({
+        where: { available: true, weekStart: { gte: monday(currentWeekStart()) }, OR: groupOwners.map(other => ({ groupId: other.id, userId: other.ownerId })), AND: [{ OR: slots }] },
+        select: { weekStart: true }
+      });
+      if (custom.some(slot => weekParity(slot.weekStart.toISOString().slice(0, 10), monday(weekStart)) === 0)) return true;
     }
   }
   return false;
@@ -274,14 +282,15 @@ app.post("/api/auth/register", authLimiter, asyncRoute(async (req, res) => {
 app.post("/api/auth/login", authLimiter, asyncRoute(async (req, res) => {
   const parsed = z.object({ username: z.string().trim().min(1).max(100), password: z.string().min(1).max(128) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Enter username and password." });
-  const user = await prisma.user.findUnique({ where: { username: parsed.data.username.toLowerCase() } });
+  const user = await req.env.DB.prepare('SELECT "id", "username", "passwordHash", "isAdmin" FROM "User" WHERE "username" = ?1 COLLATE NOCASE LIMIT 1')
+    .bind(parsed.data.username).first<{ id: string; username: string; passwordHash: string; isAdmin: number }>();
   if (user?.passwordHash.startsWith("$argon2")) {
     return res.status(409).json({ error: "This account needs a new password. Use your recovery key, or sign in with an existing session to choose one." });
   }
   if (!user || !(await verifyPassword(parsed.data.password, user.passwordHash))) return res.status(401).json({ error: "Invalid username or password." });
   await new Promise<void>((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
   req.session.userId = user.id;
-  res.json({ user: { id: user.id, username: user.username, passwordResetRequired: false, isAdmin: user.isAdmin } });
+  res.json({ user: { id: user.id, username: user.username, passwordResetRequired: false, isAdmin: user.isAdmin === 1 } });
 }));
 app.post("/api/auth/logout", requireAuth, asyncRoute(async (req, res) => {
   await new Promise<void>((resolve, reject) => req.session.destroy(error => error ? reject(error) : resolve()));
@@ -329,7 +338,8 @@ app.post("/api/auth/recover", resetLimiter, asyncRoute(async (req, res) => {
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Enter your username, recovery key, and a new password of at least 6 characters." });
 
-  const user = await prisma.user.findUnique({ where: { username: parsed.data.username.toLowerCase() }, select: { id: true, recoveryKeyHash: true } });
+  const user = await req.env.DB.prepare('SELECT "id", "recoveryKeyHash" FROM "User" WHERE "username" = ?1 COLLATE NOCASE LIMIT 1')
+    .bind(parsed.data.username).first<{ id: string; recoveryKeyHash: string | null }>();
   const keyHash = await sha256(parsed.data.recoveryKey);
   if (!user?.recoveryKeyHash || user.recoveryKeyHash !== keyHash) {
     return res.status(400).json({ error: "Username or recovery key is invalid." });
@@ -471,7 +481,7 @@ app.get("/api/schedule/biweekly/:weekStart", requireAuth, asyncRoute(async (req,
   if (typeof weekStart !== "string" || !weekSchema.safeParse(weekStart).success || !validWeekStart(weekStart)) return res.status(400).json({ error: "weekStart must be a Monday in YYYY-MM-DD format." });
   const user = await prisma.user.findUnique({ where: { id: req.session.userId! }, select: { biweeklyAnchorWeekStart: true } });
   const groups = await prisma.plannerGroup.findMany({ where: participantWhere(req.session.userId!), select: { id: true, name: true, color: true }, orderBy: { createdAt: "asc" } });
-  res.json({ weekStart, anchorWeekStart: user?.biweeklyAnchorWeekStart?.toISOString().slice(0, 10) || null, everyone: flatten(await getBiweeklyWeek(req.session.userId!, weekStart)), groups: await groupLayerPayload(req.session.userId!, groups, weekStart) });
+  res.json({ weekStart, anchorWeekStart: user?.biweeklyAnchorWeekStart?.toISOString().slice(0, 10) || null, everyone: flatten(await getBiweeklyWeek(req.session.userId!, weekStart)), groups: await groupLayerPayload(req.session.userId!, groups, weekStart, false) });
 }));
 app.put("/api/schedule/biweekly/:weekStart", requireAuth, asyncRoute(async (req, res) => {
   const weekStart = req.params.weekStart;
@@ -492,7 +502,7 @@ app.put("/api/schedule/biweekly/:weekStart", requireAuth, asyncRoute(async (req,
     const existing = await prisma.groupBiweeklySchedule.findUnique({ where: { groupId_parity: { groupId: group.groupId, parity } }, include: { slots: true } });
     const previous = new Set(existing?.slots.map(slot => `${slot.day}:${slot.slot}`) || []);
     const assigned = group.slots.filter(slot => slot.available && !previous.has(`${slot.day}:${slot.slot}`));
-    if (await hasGroupAssignmentConflict(group.groupId, assigned, weekStart, groupIds)) return res.status(409).json({ error: "One or more selected times are already reserved for another group." });
+    if (await hasGroupAssignmentConflict(group.groupId, assigned, weekStart, groupIds) || await hasGroupAssignmentConflict(group.groupId, assigned, weekStart, groupIds, true)) return res.status(409).json({ error: "One or more selected times are already reserved for another group." });
   }
   const schedules = await Promise.all(parsed.data.groups.map(group => prisma.groupBiweeklySchedule.upsert({
     where: { groupId_parity: { groupId: group.groupId, parity } },
@@ -567,7 +577,7 @@ app.put("/api/schedule/group/:groupId/biweekly/:weekStart", requireAuth, asyncRo
   if (!parsed.success || parsed.data.length !== 672) return res.status(400).json({ error: "Send all 672 alternating-week slots." });
   const current = (await getGroupLayers(userId, [groupId], weekStart, false, true)).get(groupId)!;
   const assigned = parsed.data.filter(slot => slot.available && !current[slot.day][slot.slot]);
-  if (await hasGroupAssignmentConflict(groupId, assigned, weekStart)) return res.status(409).json({ error: "One or more selected times are already reserved for another group." });
+  if (await hasGroupAssignmentConflict(groupId, assigned, weekStart) || await hasGroupAssignmentConflict(groupId, assigned, weekStart, [], true)) return res.status(409).json({ error: "One or more selected times are already reserved for another group." });
   const owner = await prisma.user.findUnique({ where: { id: userId }, select: { biweeklyAnchorWeekStart: true } });
   const anchor = owner?.biweeklyAnchorWeekStart || monday(weekStart);
   const parity = weekParity(weekStart, anchor);
@@ -588,8 +598,8 @@ app.get("/api/schedule/group/:groupId/custom/:weekStart", requireAuth, asyncRout
   const groupId = req.params.groupId, weekStart = req.params.weekStart;
   if (typeof weekStart !== "string" || !weekSchema.safeParse(weekStart).success || !validWeekStart(weekStart)) return res.status(400).json({ error: "weekStart must be a Monday in YYYY-MM-DD format." });
   if (typeof groupId !== "string" || !(await isParticipant(req.session.userId!, groupId))) return res.status(404).json({ error: "Group not found." });
-  const layers = await getGroupLayers(req.session.userId!, [groupId], weekStart, true, false);
-  res.json({ weekStart, slots: flatten(layers.get(groupId)!) });
+  const [layers, base] = await Promise.all([getGroupLayers(req.session.userId!, [groupId], weekStart, true, true), getGroupLayers(req.session.userId!, [groupId], weekStart, false, true)]);
+  res.json({ weekStart, slots: flatten(layers.get(groupId)!), baseline: flatten(base.get(groupId)!) });
 }));
 app.put("/api/schedule/group/:groupId/custom/:weekStart", requireAuth, asyncRoute(async (req, res) => {
   const userId = req.session.userId!, groupId = req.params.groupId, weekStart = req.params.weekStart;
@@ -600,8 +610,8 @@ app.put("/api/schedule/group/:groupId/custom/:weekStart", requireAuth, asyncRout
   if (!group) return res.status(404).json({ error: "Group not found or you are not its owner." });
   const parsed = slotsSchema.safeParse(req.body.slots);
   if (!parsed.success || parsed.data.length !== 672) return res.status(400).json({ error: "Send all 672 slots." });
-  const standard = (await getGroupLayers(userId, [groupId], weekStart, false, false)).get(groupId)!;
-  const current = (await getGroupLayers(userId, [groupId], weekStart, true, false)).get(groupId)!;
+  const standard = (await getGroupLayers(userId, [groupId], weekStart, false, true)).get(groupId)!;
+  const current = (await getGroupLayers(userId, [groupId], weekStart, true, true)).get(groupId)!;
   const assigned = parsed.data.filter(s => s.available).map(({ day, slot }) => ({ day, slot }));
   const newlyAssigned = assigned.filter(slot => !current[slot.day][slot.slot]);
   if (await hasGroupAssignmentConflict(groupId, newlyAssigned, weekStart)) return res.status(409).json({ error: "One or more selected times are already reserved for another group." });
@@ -609,7 +619,7 @@ app.put("/api/schedule/group/:groupId/custom/:weekStart", requireAuth, asyncRout
     prisma.groupCustomSlot.deleteMany({ where: { userId, groupId, weekStart: monday(weekStart) } }),
     prisma.groupCustomSlot.createMany({ data: parsed.data.filter(s => standard[s.day][s.slot] !== s.available).map(s => ({ userId, groupId, weekStart: monday(weekStart), day: s.day, slot: s.slot, available: s.available })) })
   ]);
-  const layers = await getGroupLayers(userId, [groupId], weekStart, true, false);
+  const layers = await getGroupLayers(userId, [groupId], weekStart, true, true);
   res.json({ weekStart, slots: flatten(layers.get(groupId)!) });
 }));
 app.delete("/api/schedule/group/:groupId/custom/:weekStart", requireAuth, asyncRoute(async (req, res) => {
@@ -625,7 +635,8 @@ app.get("/api/users/:username/schedule/:weekStart", requireAuth, asyncRoute(asyn
   const weekStart = req.params.weekStart, username = req.params.username;
   if (typeof weekStart !== "string" || !weekSchema.safeParse(weekStart).success || !validWeekStart(weekStart)) return res.status(400).json({ error: "weekStart must be a Monday." });
   if (typeof username !== "string") return res.status(400).json({ error: "Enter a valid username." });
-  const user = await prisma.user.findUnique({ where: { username: username.toLowerCase() }, select: { id: true, username: true } });
+  const user = await req.env.DB.prepare('SELECT "id", "username" FROM "User" WHERE "username" = ?1 COLLATE NOCASE LIMIT 1')
+    .bind(username).first<{ id: string; username: string }>();
   if (!user) return res.status(404).json({ error: "User not found." });
   const standard = await getStandard(user.id);
   const custom = await prisma.customWeek.findUnique({ where: { userId_weekStart: { userId: user.id, weekStart: new Date(`${weekStart}T00:00:00.000Z`) } } });
@@ -661,6 +672,40 @@ app.patch("/api/groups/:id", requireAuth, asyncRoute(async (req, res) => {
   const updated = await prisma.plannerGroup.update({ where: { id: group.id }, data: { color: parsed.data.color } });
   res.json({ group: { id: updated.id, name: updated.name, color: updated.color } });
 }));
+app.post("/api/groups/:id/transfer", requireAuth, asyncRoute(async (req, res) => {
+  const groupId = req.params.id;
+  if (typeof groupId !== "string") return res.status(404).json({ error: "Group not found or you are not its owner." });
+  const parsed = z.object({ userId: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Choose a member to transfer ownership to." });
+  const group = await prisma.plannerGroup.findUnique({ where: { id: groupId }, include: { members: true } });
+  if (!group || group.ownerId !== req.session.userId) return res.status(404).json({ error: "Group not found or you are not its owner." });
+  const newOwnerId = parsed.data.userId;
+  if (newOwnerId === group.ownerId || !group.members.some(member => member.userId === newOwnerId)) return res.status(400).json({ error: "The new owner must be a current member of the group." });
+  const [oldOwner, newOwner] = await Promise.all([
+    prisma.user.findUnique({ where: { id: group.ownerId }, select: { biweeklyAnchorWeekStart: true } }),
+    prisma.user.findUnique({ where: { id: newOwnerId }, select: { biweeklyAnchorWeekStart: true } })
+  ]);
+  const oldAnchor = oldOwner?.biweeklyAnchorWeekStart, newAnchor = newOwner?.biweeklyAnchorWeekStart;
+  // Group alternating-week parity is relative to the owner's anchor, so keep the same weeks scheduled.
+  const needsAnchor = !!oldAnchor && !newAnchor;
+  const flip = !!oldAnchor && !!newAnchor && Math.abs(Math.round((newAnchor.getTime() - oldAnchor.getTime()) / 604800000)) % 2 === 1;
+  await prisma.$transaction([
+    prisma.groupStandardSlot.deleteMany({ where: { groupId, userId: newOwnerId } }),
+    prisma.groupCustomSlot.deleteMany({ where: { groupId, userId: newOwnerId } }),
+    prisma.groupStandardSlot.updateMany({ where: { groupId, userId: group.ownerId }, data: { userId: newOwnerId } }),
+    prisma.groupCustomSlot.updateMany({ where: { groupId, userId: group.ownerId }, data: { userId: newOwnerId } }),
+    ...(needsAnchor ? [prisma.user.update({ where: { id: newOwnerId }, data: { biweeklyAnchorWeekStart: oldAnchor } })] : []),
+    ...(flip ? [
+      prisma.groupBiweeklySchedule.updateMany({ where: { groupId, parity: 0 }, data: { parity: 2 } }),
+      prisma.groupBiweeklySchedule.updateMany({ where: { groupId, parity: 1 }, data: { parity: 0 } }),
+      prisma.groupBiweeklySchedule.updateMany({ where: { groupId, parity: 2 }, data: { parity: 1 } })
+    ] : []),
+    prisma.groupMember.deleteMany({ where: { groupId, userId: newOwnerId } }),
+    prisma.groupMember.create({ data: { groupId, userId: group.ownerId } }),
+    prisma.plannerGroup.update({ where: { id: groupId }, data: { ownerId: newOwnerId } })
+  ]);
+  res.json({ message: "Ownership transferred." });
+}));
 app.post("/api/groups/:id/members", requireAuth, asyncRoute(async (req, res) => {
   const groupId = req.params.id;
   if (typeof groupId !== "string") return res.status(404).json({ error: "Group not found or you are not its owner." });
@@ -668,7 +713,8 @@ app.post("/api/groups/:id/members", requireAuth, asyncRoute(async (req, res) => 
   if (!parsed.success) return res.status(400).json({ error: "Enter a valid username." });
   const group = await prisma.plannerGroup.findUnique({ where: { id: groupId } });
   if (!group || group.ownerId !== req.session.userId) return res.status(404).json({ error: "Group not found or you are not its owner." });
-  const user = await prisma.user.findUnique({ where: { username: parsed.data.username.toLowerCase() } });
+  const user = await req.env.DB.prepare('SELECT "id" FROM "User" WHERE "username" = ?1 COLLATE NOCASE LIMIT 1')
+    .bind(parsed.data.username).first<{ id: string }>();
   if (!user) return res.status(404).json({ error: "User not found." });
   await prisma.groupMember.upsert({ where: { groupId_userId: { groupId: group.id, userId: user.id } }, create: { groupId: group.id, userId: user.id }, update: {} });
   res.status(201).json({ message: "Member added." });
@@ -700,30 +746,22 @@ app.get("/api/groups/:id/schedule/:weekStart", requireAuth, asyncRoute(async (re
   const userIds = users.map(user => user.id);
   const participantGroups = await prisma.plannerGroup.findMany({
     where: { OR: [{ ownerId: { in: userIds } }, { members: { some: { userId: { in: userIds } } } }] },
-    select: { id: true, ownerId: true, members: { select: { userId: true } } }
+    select: { id: true, name: true, color: true, ownerId: true, members: { select: { userId: true } } },
+    orderBy: [{ name: "asc" }, { id: "asc" }]
   });
-  const grids = await Promise.all(users.map(async u => {
-    const everyone = await getEffectiveWeek(u.id, weekStart);
-    const grid = everyone.map(row => [...row]);
-    const groupIds = participantGroups
-      .filter(participantGroup => participantGroup.ownerId === u.id || participantGroup.members.some(member => member.userId === u.id))
-      .map(participantGroup => participantGroup.id);
-    const layers = await getGroupLayers(u.id, groupIds, weekStart);
-    const selectedGroupLayer = layers.get(group.id) ?? emptyGrid();
-    for (const [assignedGroupId, layer] of layers) if (assignedGroupId !== group.id) {
-      for (let d = 0; d < 7; d++) for (let s = 0; s < 96; s++) if (layer[d][s]) grid[d][s] = false;
-    }
-    for (let d = 0; d < 7; d++) for (let s = 0; s < 96; s++) if (selectedGroupLayer[d][s]) grid[d][s] = true;
-    return { username: u.username, grid, groupOnly: selectedGroupLayer };
+  const [layers, grids] = await Promise.all([
+    getGroupLayers(req.session.userId!, participantGroups.map(item => item.id), weekStart),
+    Promise.all(users.map(async user => ({ ...user, grid: await getEffectiveWeek(user.id, weekStart) })))
+  ]);
+  const scheduledGroups = participantGroups.map(item => ({
+    id: item.id,
+    name: item.name,
+    color: item.color,
+    participantIds: [item.ownerId, ...item.members.map(member => member.userId)],
+    grid: layers.get(item.id)!
   }));
-  const slots = Array.from({ length: 672 }, (_, i) => {
-    const day = Math.floor(i / 96), slot = i % 96;
-    const unavailable = grids.filter(g => !g.grid[day][slot]).map(g => g.username);
-    const available = grids.length - unavailable.length;
-    const status = available === grids.length ? "green" : unavailable.length === 1 ? "yellow" : "red";
-    const groupOnly = grids.some(g => g.groupOnly[day][slot]);
-    return { day, slot, status, unavailable, groupOnly };
-  });
+  scheduledGroups.sort((a, b) => Number(b.id === group.id) - Number(a.id === group.id));
+  const slots = groupScheduleSlots(grids, scheduledGroups, group.id);
   const completions = await prisma.weekCompletion.findMany({ where: { userId: { in: userIds }, weekStart: monday(weekStart) }, select: { userId: true } });
   const finishedIds = new Set(completions.map(row => row.userId));
   res.json({ group: { id: group.id, name: group.name, color: group.color }, members: grids.map(g => g.username), finishedMembers: users.filter(u => finishedIds.has(u.id)).map(u => u.username), slots });
