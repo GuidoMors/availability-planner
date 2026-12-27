@@ -1,22 +1,19 @@
 import type { D1Database } from "@cloudflare/workers-types";
+import { plannerUser, type AccountsService, type PlannerUser } from "./accounts.js";
 
 export interface WorkerEnv {
   DB: D1Database;
-  SESSION_SECRET: string;
+  ACCOUNTS: AccountsService;
   CORS_ORIGINS: string;
-  SESSION_COOKIE_SAME_SITE: "lax" | "strict" | "none";
-  SESSION_COOKIE_SECURE: string;
 }
 
 export interface WorkerRequest {
   params: Record<string, string>;
   body: Record<string, unknown>;
   ip: string;
-  session: {
-    userId?: string;
-    regenerate(callback: (error?: Error) => void): void;
-    destroy(callback?: (error?: Error) => void): void;
-  };
+  origin: string | null;
+  /** Who is signed in, from the login cookie that Voedgoem and CommonTime share. */
+  session: { token: string | null; user: PlannerUser | null; userId?: string };
   env: WorkerEnv;
 }
 
@@ -24,16 +21,15 @@ export interface WorkerResponse {
   status(code: number): this;
   json(value: unknown): this;
   end(): this;
-  clearCookie(name: string): this;
+  /** Passes on a Set-Cookie value made by the accounts service. */
+  setCookie(cookie: string): this;
 }
 
 type NextFunction = (error?: unknown) => void;
 type Handler = (request: WorkerRequest, response: WorkerResponse, next: NextFunction) => unknown;
 type Route = { method: string; pattern: RegExp; keys: string[]; handlers: Handler[] };
-type SessionData = { userId?: string; cookie?: Record<string, unknown> };
 
-const COOKIE_NAME = "availability.sid";
-const SESSION_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+const COOKIE_NAME = "voedgoem_session";
 const encoder = new TextEncoder();
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -42,47 +38,16 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 
-function randomId(): string {
-  return toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-}
-
-async function hmac(secret: string, value: string): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value)));
-  let binary = "";
-  for (const byte of signature) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/=+$/, "");
-}
-
-function equal(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let mismatch = 0;
-  for (let index = 0; index < left.length; index++) mismatch |= left.charCodeAt(index) ^ right.charCodeAt(index);
-  return mismatch === 0;
-}
-
-async function readSessionId(request: Request, secret: string): Promise<string | null> {
-  const cookieHeader = request.headers.get("Cookie") || "";
-  const cookie = cookieHeader.split(";").map(value => value.trim()).find(value => value.startsWith(`${COOKIE_NAME}=`));
-  if (!cookie) return null;
-  let value: string;
-  try {
-    value = decodeURIComponent(cookie.slice(COOKIE_NAME.length + 1));
-  } catch {
-    return null;
-  }
-  if (!value.startsWith("s:")) return null;
-  const separator = value.lastIndexOf(".");
-  if (separator < 3) return null;
-  const sid = value.slice(2, separator);
-  return equal(value.slice(separator + 1), await hmac(secret, sid)) ? sid : null;
+function readSessionToken(request: Request): string | null {
+  const cookies = (request.headers.get("Cookie") || "").split(";").map(value => value.trim());
+  return cookies.find(value => value.startsWith(`${COOKIE_NAME}=`))?.slice(COOKIE_NAME.length + 1) || null;
 }
 
 class ResponseBuilder implements WorkerResponse {
   statusCode = 200;
   body: string | null = null;
   headers = new Headers();
-  clearSessionCookie = false;
+  cookie: string | null = null;
 
   status(code: number): this {
     this.statusCode = code;
@@ -100,8 +65,8 @@ class ResponseBuilder implements WorkerResponse {
     return this;
   }
 
-  clearCookie(name: string): this {
-    if (name === COOKIE_NAME) this.clearSessionCookie = true;
+  setCookie(cookie: string): this {
+    this.cookie = cookie;
     return this;
   }
 }
@@ -177,56 +142,21 @@ export class WorkerApp {
       return Response.json({ error: "Invalid URL parameter." }, { status: 400, headers: corsHeaders });
     }
 
-    const originalSid = await readSessionId(request, env.SESSION_SECRET);
-    let sid = originalSid;
-    let storedSession: SessionData = {};
-    if (sid) {
-      const stored = await env.DB.prepare('SELECT "sess", "expire" FROM "user_sessions" WHERE "sid" = ?1').bind(sid).first<{ sess: string; expire: string }>();
-      if (stored && Date.parse(stored.expire) > Date.now()) {
-        const parsed: unknown = JSON.parse(stored.sess);
-        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("Stored session data is invalid.");
-        storedSession = parsed as SessionData;
-      } else if (stored) {
-        await env.DB.prepare('DELETE FROM "user_sessions" WHERE "sid" = ?1').bind(sid).run();
-        sid = null;
-      }
+    const token = readSessionToken(request);
+    let user: PlannerUser | null = null;
+    try {
+      const account = token ? await env.ACCOUNTS.session(token) : null;
+      if (account) user = await plannerUser(env.DB, account);
+    } catch (error) {
+      console.error("Reading the session failed", error);
+      return Response.json({ error: "Your account could not be loaded. Please try again." }, { status: 503, headers: corsHeaders });
     }
-    const session: SessionData = { ...storedSession };
-    let sessionDestroyed = false;
-    const sessionApi = session as WorkerRequest["session"];
-    Object.defineProperties(sessionApi, {
-      regenerate: {
-        enumerable: false,
-        value: (callback: (error?: Error) => void) => {
-          const previousSid = sid;
-          sid = randomId();
-          for (const key of Object.keys(session)) delete session[key as keyof SessionData];
-          sessionDestroyed = false;
-          const remove = previousSid
-            ? env.DB.prepare('DELETE FROM "user_sessions" WHERE "sid" = ?1').bind(previousSid).run()
-            : Promise.resolve();
-          void remove.then(() => callback()).catch(error => callback(error instanceof Error ? error : new Error(String(error))));
-        }
-      },
-      destroy: {
-        enumerable: false,
-        value: (callback?: (error?: Error) => void) => {
-          const previousSid = sid;
-          sid = null;
-          sessionDestroyed = true;
-          for (const key of Object.keys(session)) delete session[key as keyof SessionData];
-          const remove = previousSid
-            ? env.DB.prepare('DELETE FROM "user_sessions" WHERE "sid" = ?1').bind(previousSid).run()
-            : Promise.resolve();
-          void remove.then(() => callback?.()).catch(error => callback?.(error instanceof Error ? error : new Error(String(error))));
-        }
-      }
-    });
     const apiRequest: WorkerRequest = {
       params,
       body,
       ip: request.headers.get("CF-Connecting-IP") || "unknown",
-      session: sessionApi,
+      origin,
+      session: { token, user, userId: user?.id },
       env
     };
     const apiResponse = new ResponseBuilder();
@@ -251,31 +181,7 @@ export class WorkerApp {
       apiResponse.status(500).json({ error: "An unexpected server error occurred." });
     }
 
-    const now = Date.now();
-    if (sessionDestroyed || !session.userId) {
-      if (originalSid && !sessionDestroyed) await env.DB.prepare('DELETE FROM "user_sessions" WHERE "sid" = ?1').bind(originalSid).run();
-    } else if (session.userId) {
-      sid ||= randomId();
-      const expires = new Date(now + SESSION_MAX_AGE);
-      session.cookie = {
-        ...session.cookie,
-        originalMaxAge: SESSION_MAX_AGE,
-        expires: expires.toISOString(),
-        httpOnly: true,
-        path: "/",
-        sameSite: env.SESSION_COOKIE_SAME_SITE,
-        secure: env.SESSION_COOKIE_SECURE === "true"
-      };
-      await env.DB.prepare(
-        'INSERT INTO "user_sessions" ("sid", "sess", "expire") VALUES (?1, ?2, ?3) ON CONFLICT("sid") DO UPDATE SET "sess" = excluded."sess", "expire" = excluded."expire"'
-      ).bind(sid, JSON.stringify(session), expires.toISOString()).run();
-      const signed = `s:${sid}.${await hmac(env.SESSION_SECRET, sid)}`;
-      const sameSite = env.SESSION_COOKIE_SAME_SITE[0].toUpperCase() + env.SESSION_COOKIE_SAME_SITE.slice(1);
-      corsHeaders.append("Set-Cookie", `${COOKIE_NAME}=${encodeURIComponent(signed)}; Path=/; Expires=${expires.toUTCString()}; HttpOnly; SameSite=${sameSite}${env.SESSION_COOKIE_SECURE === "true" ? "; Secure" : ""}`);
-    }
-    if (apiResponse.clearSessionCookie) {
-      corsHeaders.append("Set-Cookie", `${COOKIE_NAME}=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=${env.SESSION_COOKIE_SAME_SITE}${env.SESSION_COOKIE_SECURE === "true" ? "; Secure" : ""}`);
-    }
+    if (apiResponse.cookie) corsHeaders.append("Set-Cookie", apiResponse.cookie);
     apiResponse.headers.forEach((value, key) => corsHeaders.set(key, value));
     return new Response(apiResponse.body, { status: apiResponse.statusCode, headers: corsHeaders });
   }

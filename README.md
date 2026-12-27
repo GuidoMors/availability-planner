@@ -15,10 +15,7 @@ From this repository root:
    ```bash
    npm install
    ```
-2. Copy `server/.dev.vars.example` to `server/.dev.vars`. Set `SESSION_SECRET` to a unique random value of at least 32 characters. Keep these development values:
-   - `CORS_ORIGINS=http://localhost:5173`
-   - `SESSION_COOKIE_SAME_SITE=lax`
-   - `SESSION_COOKIE_SECURE=false`
+2. Copy `server/.dev.vars.example` to `server/.dev.vars`. Accounts come from Voedgoem, so also run `voedgoem-server` locally on another port (`npm run dev -- --port 8788`); Wrangler connects the two.
 3. Create a local D1 database and apply the schema:
    ```bash
    npm run db:migrate:local
@@ -43,18 +40,12 @@ From the backend repository root:
    ```
 2. Copy the returned `database_id` into `server/wrangler.jsonc`, replacing the all-zero placeholder. Keep the binding name `DB` and database name `availability-planner`.
 3. Configure the production values in `server/wrangler.jsonc`:
-   - `CORS_ORIGINS`: the same exact origin (comma-separate additional trusted origins)
-   - `SESSION_COOKIE_SAME_SITE`: `none`
-   - `SESSION_COOKIE_SECURE`: `true`
+   - `CORS_ORIGINS`: the exact site origin (comma-separate additional trusted origins)
 4. Apply any new D1 migrations:
    ```bash
    npm run db:migrate:remote
    ```
-5. Add production secrets:
-   ```bash
-   npx wrangler secret put SESSION_SECRET --config server/wrangler.jsonc
-   ```
-   Use the existing `SESSION_SECRET` from the former API if you want imported active sessions to remain valid; otherwise users will need to sign in again. Do not commit `.dev.vars`, secrets, or SQL exports.
+5. Deploy `voedgoem-api` first: this Worker binds to its `Accounts` entrypoint.
 6. Deploy:
    ```bash
    npm run deploy
@@ -86,25 +77,20 @@ The existing `server/availability.db` is ignored by Git and stays unchanged by t
 
 The D1 migration creates the schema and Worker rate-limit table; the export script imports rows only and does not overwrite schema or migration records.
 
-## Existing account passwords
+## Accounts
 
-Existing users have Argon2id hashes. That legacy hashing workload does not fit reliably within Cloudflare Workers Free's 10 ms CPU limit, so the Worker deliberately does not attempt to verify those hashes. The imported schedules, groups, users, and sessions are preserved, but legacy users must set a new password:
+Accounts, passwords, recovery keys and sessions live in Voedgoem (`voedgoem-server/src/accounts-entrypoint.ts`). This Worker calls them over the `ACCOUNTS` service binding. A planner `User` row is linked by `accountId` and is created on someone's first visit. The `passwordHash`, `recoveryKeyHash` and `user_sessions` data in this database is no longer used.
 
-- Users with a still-valid imported session can use the in-app password migration prompt. Session continuity requires importing `user_sessions` (the exporter does this) and setting the same `SESSION_SECRET` in Cloudflare.
-- Existing users also need a recovery key. For each account, the administrator can generate one:
-  ```bash
-  npm run db:recovery-key -w server -- <username>
-  npx wrangler d1 execute availability-planner --remote --config server/wrangler.jsonc --file=server/d1-recovery-key.sql
-  ```
-  The command displays the recovery key once and writes only its hash to the SQL file. Confirm Wrangler returns the intended username, share the key privately with that account owner, then securely delete the ignored SQL file. The user can then use **Forgot password** to set a new password. For an account without a valid session, this also replaces the legacy Argon2 password.
-
-New accounts receive a high-entropy recovery key displayed only once after signup. D1 stores only its SHA-256 hash. Recovery keys are single-use: successful recovery consumes the key, changes the password, and signs out existing sessions. New, migrated, and recovered passwords must be 6–128 characters and are stored as PBKDF2-SHA-256 hashes using 100,000 iterations via Web Crypto, the iteration ceiling supported by Cloudflare Workers' Web Crypto implementation. The Worker enforces credentialed CORS, HTTP-only signed sessions, D1-backed rate limits, and the existing API route behavior.
+`server/scripts/link-accounts.mjs` links the users from before this change. It prints a plan unless `--apply` is given:
+```bash
+node server/scripts/link-accounts.mjs <voedgoem-server folder> --remote
+```
 
 ## Administration
 
 The `groomp` account is promoted to administrator by the admin-users migration. Apply migrations to existing databases before deployment; the SQLite data export also grants administrator status to `groomp` after inserting imported users, so the documented export-then-import workflow preserves the promotion.
 
-Administrators see an **Admin** tab listing registered usernames, join dates, and recovery-key status. They can generate a replacement recovery key for any account. Each generated key is displayed once and only its SHA-256 hash is stored; generating a replacement invalidates the prior key. Administrators should share keys privately with the account owner.
+Administrators see an **Admin** tab listing registered usernames, join dates, and recovery-key status. They can generate a replacement recovery key for any account. This needs admin rights on Voedgoem too, because the key opens the account on both sites. Each generated key is displayed once and only its SHA-256 hash is stored; generating a replacement invalidates the prior key. Administrators should share keys privately with the account owner.
 
 ## Useful commands
 

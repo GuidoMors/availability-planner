@@ -15,8 +15,7 @@
     "db:generate": "prisma generate",
     "db:migrate:local": "wrangler d1 migrations apply availability-planner --local",
     "db:migrate:remote": "wrangler d1 migrations apply availability-planner --remote",
-    "db:export-sqlite": "node scripts/export-sqlite.mjs",
-    "db:recovery-key": "node scripts/create-recovery-key-sql.mjs"
+    "db:export-sqlite": "node scripts/export-sqlite.mjs"
   },
   "dependencies": {
     "@prisma/adapter-d1": "^7.10.1",

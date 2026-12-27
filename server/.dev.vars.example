@@ -1,4 +1,1 @@
-SESSION_SECRET=replace-with-a-long-random-secret-at-least-32-characters
 CORS_ORIGINS=http://localhost:5173
-SESSION_COOKIE_SAME_SITE=lax
-SESSION_COOKIE_SECURE=false

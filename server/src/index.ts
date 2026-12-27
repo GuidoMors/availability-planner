@@ -4,6 +4,7 @@ import { PrismaClient } from "./generated/prisma/client";
 import { z } from "zod";
 import { WorkerApp, rateLimit, type WorkerEnv, type WorkerRequest as Request, type WorkerResponse as Response } from "./worker-app.js";
 import { groupScheduleSlots, weekParity } from "./group-schedule.js";
+import { plannerUser, type AccountError } from "./accounts.js";
 
 const prismaContext = new AsyncLocalStorage<PrismaClient>();
 const prisma = new Proxy({} as PrismaClient, {
@@ -25,56 +26,12 @@ function requireAuth(req: Request, res: Response, next: (error?: unknown) => voi
   if (!req.session.userId) return res.status(401).json({ error: "Please log in." });
   next();
 }
-const requireAdmin = asyncRoute(async (req, res, next) => {
-  const user = await prisma.user.findUnique({ where: { id: req.session.userId! }, select: { isAdmin: true } });
-  if (!user?.isAdmin) return res.status(403).json({ error: "Administrator access is required." });
+function requireAdmin(req: Request, res: Response, next: (error?: unknown) => void) {
+  if (!req.session.user?.isAdmin) return res.status(403).json({ error: "Administrator access is required." });
   next();
-});
-
-const encoder = new TextEncoder();
-const PASSWORD_ITERATIONS = 100_000;
-function base64(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
-function fromBase64(value: string): Uint8Array {
-  const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from(binary, character => character.charCodeAt(0));
-}
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
-}
-async function hashPassword(password: string): Promise<string> {
-  const salt = new Uint8Array(new ArrayBuffer(16));
-  crypto.getRandomValues(salt);
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: PASSWORD_ITERATIONS }, key, 256);
-  return `pbkdf2$sha256$${PASSWORD_ITERATIONS}$${base64(salt)}$${base64(new Uint8Array(bits))}`;
-}
-async function verifyPassword(password: string, encoded: string): Promise<boolean> {
-  const [algorithm, digest, iterationsText, saltText, expectedText] = encoded.split("$");
-  if (algorithm !== "pbkdf2" || digest !== "sha256" || !/^\d+$/.test(iterationsText || "")) return false;
-  const iterations = Number(iterationsText);
-  if (iterations !== PASSWORD_ITERATIONS || !saltText || !expectedText) return false;
-  const salt = fromBase64(saltText);
-  const expected = fromBase64(expectedText);
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: toArrayBuffer(salt), iterations }, key, expected.length * 8));
-  if (bits.length !== expected.length) return false;
-  let mismatch = 0;
-  for (let index = 0; index < bits.length; index++) mismatch |= bits[index] ^ expected[index];
-  return mismatch === 0;
-}
-async function sha256(value: string): Promise<string> {
-  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("");
-}
-function randomToken(): string {
-  return base64(crypto.getRandomValues(new Uint8Array(32)));
-}
-const usernameSchema = z.string().trim().min(3).max(24).regex(/^[a-zA-Z0-9_]+$/, "Use letters, numbers, and underscores only.");
+const accountError = (res: Response, failure: AccountError) => res.status(failure.status).json({ error: failure.error });
+const usernameSchema = z.string().trim().min(2).max(24).regex(/^[a-zA-Z0-9_]+$/, "Use letters, numbers, and underscores only.");
 const slotsSchema = z.array(z.object({ day: z.number().int().min(0).max(6), slot: z.number().int().min(0).max(95), available: z.boolean() })).max(672);
 const weekSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const validWeekStart = (s: string) => {
@@ -261,97 +218,49 @@ async function hasConflictingGroupAssignments(groups: { groupId: string; slots: 
   return false;
 }
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
+// Accounts are shared with Voedgoem, which checks passwords and owns the login session.
+const credentialsSchema = z.object({ username: z.string().max(100), password: z.string().max(200) });
 app.post("/api/auth/register", authLimiter, asyncRoute(async (req, res) => {
-  const schema = z.object({ username: usernameSchema, password: z.string().min(6).max(128) });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Username must be 3–24 letters/numbers/underscores; password must be 6–128 characters." });
-  const username = parsed.data.username.toLowerCase();
-  if (await prisma.user.findUnique({ where: { username } })) return res.status(409).json({ error: "Username is already taken." });
-  const recoveryKey = randomToken();
-  const user = await prisma.user.create({
-    data: {
-      username,
-      passwordHash: await hashPassword(parsed.data.password),
-      recoveryKeyHash: await sha256(recoveryKey)
-    }
-  });
-  await prisma.standardSlot.createMany({ data: Array.from({ length: 672 }, (_, i) => ({ userId: user.id, day: Math.floor(i / 96), slot: i % 96, available: false })) });
-  req.session.userId = user.id;
-  res.status(201).json({ user: { id: user.id, username: user.username, passwordResetRequired: false, isAdmin: user.isAdmin }, recoveryKey });
+  const parsed = credentialsSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Enter username and password." });
+  const result = await req.env.ACCOUNTS.register(parsed.data, { ip: req.ip, origin: req.origin });
+  if (!result.ok) return accountError(res, result);
+  const user = await plannerUser(req.env.DB, result.account);
+  res.setCookie(result.cookie).status(201).json({ user, recoveryKey: result.recoveryKey });
 }));
 app.post("/api/auth/login", authLimiter, asyncRoute(async (req, res) => {
-  const parsed = z.object({ username: z.string().trim().min(1).max(100), password: z.string().min(1).max(128) }).safeParse(req.body);
+  const parsed = credentialsSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Enter username and password." });
-  const user = await req.env.DB.prepare('SELECT "id", "username", "passwordHash", "isAdmin" FROM "User" WHERE "username" = ?1 COLLATE NOCASE LIMIT 1')
-    .bind(parsed.data.username).first<{ id: string; username: string; passwordHash: string; isAdmin: number }>();
-  if (user?.passwordHash.startsWith("$argon2")) {
-    return res.status(409).json({ error: "This account needs a new password. Use your recovery key, or sign in with an existing session to choose one." });
-  }
-  if (!user || !(await verifyPassword(parsed.data.password, user.passwordHash))) return res.status(401).json({ error: "Invalid username or password." });
-  await new Promise<void>((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
-  req.session.userId = user.id;
-  res.json({ user: { id: user.id, username: user.username, passwordResetRequired: false, isAdmin: user.isAdmin === 1 } });
+  const result = await req.env.ACCOUNTS.login(parsed.data, { ip: req.ip, origin: req.origin });
+  if (!result.ok) return accountError(res, result);
+  const user = await plannerUser(req.env.DB, result.account);
+  res.setCookie(result.cookie).json({ user });
 }));
-app.post("/api/auth/logout", requireAuth, asyncRoute(async (req, res) => {
-  await new Promise<void>((resolve, reject) => req.session.destroy(error => error ? reject(error) : resolve()));
-  res.clearCookie("availability.sid");
-  res.status(204).end();
+app.post("/api/auth/logout", asyncRoute(async (req, res) => {
+  const { cookie } = await req.env.ACCOUNTS.logout(req.session.token, req.origin);
+  res.setCookie(cookie).status(204).end();
 }));
-app.get("/api/auth/me", asyncRoute(async (req, res) => {
-  if (!req.session.userId) return res.json({ user: null });
-  const user = await prisma.user.findUnique({ where: { id: req.session.userId }, select: { id: true, username: true, passwordHash: true, isAdmin: true } });
-  if (user) res.json({ user: { id: user.id, username: user.username, passwordResetRequired: user.passwordHash.startsWith("$argon2"), isAdmin: user.isAdmin } });
-  else res.json({ user: null });
-}));
-app.get("/api/admin/users", requireAuth, requireAdmin, asyncRoute(async (_req, res) => {
-  const users = await prisma.user.findMany({
-    orderBy: { username: "asc" },
-    select: { id: true, username: true, createdAt: true, isAdmin: true, recoveryKeyHash: true }
-  });
-  res.json({ users: users.map(({ recoveryKeyHash, ...user }) => ({ ...user, hasRecoveryKey: recoveryKeyHash !== null })) });
+app.get("/api/auth/me", (req, res) => res.json({ user: req.session.user }));
+app.get("/api/admin/users", requireAuth, requireAdmin, asyncRoute(async (req, res) => {
+  const [users, withKey] = await Promise.all([
+    prisma.user.findMany({ orderBy: { username: "asc" }, select: { id: true, username: true, createdAt: true, isAdmin: true, accountId: true } }),
+    req.env.ACCOUNTS.accountsWithRecoveryKey()
+  ]);
+  const keys = new Set(withKey);
+  res.json({ users: users.map(({ accountId, ...user }) => ({ ...user, hasRecoveryKey: accountId !== null && keys.has(accountId) })) });
 }));
 app.post("/api/admin/users/:id/recovery-key", requireAuth, requireAdmin, asyncRoute(async (req, res) => {
-  const userId = req.params.id;
-  if (typeof userId !== "string") return res.status(404).json({ error: "User not found." });
-  const recoveryKey = randomToken();
-  const updated = await prisma.user.updateMany({
-    where: { id: userId },
-    data: { recoveryKeyHash: await sha256(recoveryKey) }
-  });
-  if (updated.count !== 1) return res.status(404).json({ error: "User not found." });
-  res.json({ recoveryKey });
-}));
-app.post("/api/auth/migrate-password", requireAuth, asyncRoute(async (req, res) => {
-  const parsed = z.object({ password: z.string().min(6).max(128) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Password must be 6–128 characters." });
-  const user = await prisma.user.findUnique({ where: { id: req.session.userId! }, select: { passwordHash: true } });
-  if (!user) return res.status(401).json({ error: "Please log in." });
-  if (!user.passwordHash.startsWith("$argon2")) return res.status(409).json({ error: "This account does not need a password migration." });
-  await prisma.user.update({ where: { id: req.session.userId! }, data: { passwordHash: await hashPassword(parsed.data.password) } });
-  res.json({ message: "Your password was updated." });
+  const user = await prisma.user.findUnique({ where: { id: req.params.id }, select: { accountId: true } });
+  if (!user?.accountId) return res.status(404).json({ error: "User not found." });
+  const result = await req.env.ACCOUNTS.createRecoveryKey(req.session.token!, user.accountId);
+  if (!result.ok) return accountError(res, result);
+  res.json({ recoveryKey: result.recoveryKey });
 }));
 app.post("/api/auth/recover", resetLimiter, asyncRoute(async (req, res) => {
-  const parsed = z.object({
-    username: usernameSchema,
-    recoveryKey: z.string().trim().min(20).max(200),
-    password: z.string().min(6).max(128)
-  }).safeParse(req.body);
+  const parsed = credentialsSchema.extend({ recoveryKey: z.string().max(200) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Enter your username, recovery key, and a new password of at least 6 characters." });
-
-  const user = await req.env.DB.prepare('SELECT "id", "recoveryKeyHash" FROM "User" WHERE "username" = ?1 COLLATE NOCASE LIMIT 1')
-    .bind(parsed.data.username).first<{ id: string; recoveryKeyHash: string | null }>();
-  const keyHash = await sha256(parsed.data.recoveryKey);
-  if (!user?.recoveryKeyHash || user.recoveryKeyHash !== keyHash) {
-    return res.status(400).json({ error: "Username or recovery key is invalid." });
-  }
-
-  const updated = await prisma.user.updateMany({
-    where: { id: user.id, recoveryKeyHash: user.recoveryKeyHash },
-    data: { passwordHash: await hashPassword(parsed.data.password), recoveryKeyHash: null }
-  });
-  if (updated.count !== 1) return res.status(400).json({ error: "Username or recovery key is invalid." });
-
-  await req.env.DB.prepare(`DELETE FROM "user_sessions" WHERE json_extract("sess", '$.userId') = ?1`).bind(user.id).run();
+  const result = await req.env.ACCOUNTS.resetPassword(parsed.data.username, parsed.data.recoveryKey, parsed.data.password);
+  if (!result.ok) return accountError(res, result);
   res.json({ message: "Password updated. Sign in with your new password." });
 }));
 
@@ -769,13 +678,6 @@ app.get("/api/groups/:id/schedule/:weekStart", requireAuth, asyncRoute(async (re
 
 export default {
   async fetch(request: globalThis.Request, env: WorkerEnv): Promise<globalThis.Response> {
-    if (typeof env.SESSION_SECRET !== "string" || env.SESSION_SECRET.length < 32) {
-      return globalThis.Response.json({ error: "SESSION_SECRET must be at least 32 characters." }, { status: 500 });
-    }
-    const sameSite = z.enum(["lax", "strict", "none"]).safeParse(env.SESSION_COOKIE_SAME_SITE);
-    if (!sameSite.success || (sameSite.data === "none" && env.SESSION_COOKIE_SECURE !== "true")) {
-      return globalThis.Response.json({ error: "Invalid session cookie configuration." }, { status: 500 });
-    }
     const client = new PrismaClient({ adapter: new PrismaD1(env.DB) });
     try {
       return await prismaContext.run(client, () => app.fetch(request, env));

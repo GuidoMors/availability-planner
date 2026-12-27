@@ -4,6 +4,11 @@
   "main": "src/index.ts",
   "compatibility_date": "2025-09-01",
   "compatibility_flags": ["nodejs_compat"],
+  // The login cookie is shared by voedgoem.app and its subdomains, so the API must live there too.
+  "routes": [{ "pattern": "commontime-api.voedgoem.app", "custom_domain": true }],
+  "workers_dev": true,
+  // Accounts and sessions live in Voedgoem. Deploy voedgoem-api first when its entrypoint changes.
+  "services": [{ "binding": "ACCOUNTS", "service": "voedgoem-api", "entrypoint": "Accounts" }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -13,9 +18,7 @@
     }
   ],
   "vars": {
-    "CORS_ORIGINS": "https://commontime.guidomors.workers.dev, https://commontime.voedgoem.app",
-    "SESSION_COOKIE_SAME_SITE": "none",
-    "SESSION_COOKIE_SECURE": "true"
+    "CORS_ORIGINS": "https://commontime.guidomors.workers.dev, https://commontime.voedgoem.app"
   },
   "observability": {
     "enabled": true
