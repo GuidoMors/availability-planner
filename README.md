@@ -86,15 +86,26 @@ Accounts, passwords, recovery keys and sessions live in Voedgoem (`voedgoem-serv
 node server/scripts/link-accounts.mjs <voedgoem-server folder> --remote
 ```
 
+## Dutch time
+
+A week is the date of its Monday, a day has 96 quarters, and all of them are Dutch time (Europe/Amsterdam). `server/src/dutch-time.ts` turns them into moments.
+
+## Folders and quests
+
+Only administrators make groups and folders. An administrator who makes a group owns it and can give it to a member.
+
+The class `Planner` in `server/src/index.ts` is the way in for Urchin, over a service binding. When a GM accepts a group for a quest, Urchin makes a group here (`questId`) in the folder *Urchin*, owned by that GM. Its members, folder and end are decided in Urchin, so the site refuses to change those. Deploy this Worker before an Urchin version that needs a new method.
+
 ## Administration
 
 The `groomp` account is promoted to administrator by the admin-users migration. Apply migrations to existing databases before deployment; the SQLite data export also grants administrator status to `groomp` after inserting imported users, so the documented export-then-import workflow preserves the promotion.
 
-Administrators see an **Admin** tab listing registered usernames, join dates, and recovery-key status. They can generate a replacement recovery key for any account. This needs admin rights on Voedgoem too, because the key opens the account on both sites. Each generated key is displayed once and only its SHA-256 hash is stored; generating a replacement invalidates the prior key. Administrators should share keys privately with the account owner.
+Administrators see an **Admin** page with the folders and a list of registered usernames, join dates, and recovery-key status. They can generate a replacement recovery key for any account. This needs admin rights on Voedgoem too, because the key opens the account on both sites. Each generated key is displayed once and only its SHA-256 hash is stored; generating a replacement invalidates the prior key. Administrators should share keys privately with the account owner.
 
 ## Useful commands
 
 - `npm run typecheck` — check Worker and generated Prisma Client types
+- `node --test --experimental-strip-types server/src/*.test.mjs` — run the tests
 - `npm run build` — Prisma generation and Wrangler dry-run bundle
 - `npm run db:generate` — regenerate the Prisma Client
 - `npm run db:migrate:local` / `npm run db:migrate:remote` — apply D1 migrations

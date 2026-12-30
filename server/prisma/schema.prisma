@@ -79,13 +79,26 @@ model PlannerGroup {
   name      String
   color     String        @default("#5667df")
   ownerId   String
+  folderId  String?
+  questId   String?       @unique
+  questLink String?
   createdAt DateTime      @default(now())
+  folder    GroupFolder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
   owner     User          @relation("GroupOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   members   GroupMember[]
   standardSlots GroupStandardSlot[]
   customSlots GroupCustomSlot[]
   biweeklySlots BiweeklySlot[]
   groupBiweeklySchedules GroupBiweeklySchedule[]
+
+  @@index([folderId])
+}
+
+model GroupFolder {
+  id        String         @id @default(cuid())
+  name      String
+  createdAt DateTime       @default(now())
+  groups    PlannerGroup[]
 }
 
 model GroupMember {

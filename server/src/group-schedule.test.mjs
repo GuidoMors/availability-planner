@@ -18,9 +18,9 @@ test("group calendar identifies overlapping reservations and affected members", 
   ];
   const slots = groupScheduleSlots(users, groups, "selected");
   assert.equal(slots.length, 672);
-  assert.deepEqual(slots[0], { day: 0, slot: 0, status: "green", unavailable: [], groupOnly: false, scheduledGroups: [] });
+  assert.deepEqual(slots[0], { day: 0, slot: 0, status: "green", unavailable: [], cannot: [], groupOnly: false, scheduledGroups: [] });
   assert.deepEqual(slots[1], {
-    day: 0, slot: 1, status: "yellow", unavailable: ["Alice"], groupOnly: false,
+    day: 0, slot: 1, status: "yellow", unavailable: ["Alice"], cannot: ["Alice"], groupOnly: false,
     scheduledGroups: [{ id: "other", name: "Other", color: "#222222", players: ["Alice"] }]
   });
   assert.equal(slots[2].status, "yellow");
@@ -37,6 +37,7 @@ test("selected-group assignments preserve normal availability unless another boo
   const slots = groupScheduleSlots(users, groups, "selected");
   assert.equal(slots[0].status, "green");
   assert.equal(slots[0].groupOnly, true);
+  assert.deepEqual(slots[0].cannot, ["Alice"], "a planned session still says who cannot come");
   assert.deepEqual(slots[1].unavailable, ["Alice"]);
 });
 

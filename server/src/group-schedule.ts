@@ -30,11 +30,11 @@ export function groupScheduleSlots(
       }))
       .filter(group => group.players.length > 0);
     const groupOnly = scheduledGroups.some(group => group.id === selectedGroupId);
-    const unavailable = users.filter(user => {
-      const otherReservation = scheduledGroups.some(group => group.id !== selectedGroupId && group.players.includes(user.username));
-      return otherReservation || (!groupOnly && !user.grid[day][slot]);
-    }).map(user => user.username);
+    const reserved = (user: { username: string }) => scheduledGroups.some(group => group.id !== selectedGroupId && group.players.includes(user.username));
+    const unavailable = users.filter(user => reserved(user) || (!groupOnly && !user.grid[day][slot])).map(user => user.username);
+    // also during a session of this group itself, so that a planned session says who cannot come after all
+    const cannot = users.filter(user => reserved(user) || !user.grid[day][slot]).map(user => user.username);
     const status = unavailable.length === 0 ? "green" : unavailable.length === 1 ? "yellow" : "red";
-    return { day, slot, status, unavailable, groupOnly, scheduledGroups };
+    return { day, slot, status, unavailable, cannot, groupOnly, scheduledGroups };
   });
 }
